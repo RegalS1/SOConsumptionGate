@@ -8,6 +8,11 @@
 #include "Gate.h"
 #include "Doses.h"
 
+// Windows headers can define ERROR as a numeric macro, hiding REX::ERROR.
+#ifdef ERROR
+#  undef ERROR
+#endif
+
 namespace {
 using Manager = RE::ActorEquipManager;
 using Result = Manager::CanEquipResult;
