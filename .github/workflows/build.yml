@@ -1,0 +1,38 @@
+name: Fallout 4 consumption gate
+on: [workflow_dispatch, push]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+
+      - name: Test gate
+        shell: pwsh
+        run: |
+          g++ -std=c++20 test.cpp -o gate-test.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./gate-test.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          g++ -std=c++20 dose_test.cpp -o dose-test.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./dose-test.exe
+
+      - name: Build for 1.11.240
+        shell: pwsh
+        run: ./BuildNative.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SOConsumptionGate-0.5.0
+          path: SOConsumptionGate.dll
+          if-no-files-found: error
