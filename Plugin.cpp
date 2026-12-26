@@ -2,6 +2,7 @@
 #include <RE/Fallout.h>
 #include <MinHook.h>
 #include <chrono>
+#include <string_view>
 #include <filesystem>
 #include <atomic>
 #include <type_traits>
@@ -105,14 +106,61 @@ bool checkChem(RE::Actor* actor, RE::TESForm* item, bool query, Apply apply) {
     return allowed;
 }
 
+// Read-only diagnostics. No per-frame checks or saved state.
+std::atomic<unsigned> seenCan{},seenEquip{},playerCan{},playerEquip{},events{};
+void snapshot(const char* reason){
+    if(!ready || !traceUse) return;
+    const auto f=channels[0].read();
+    const auto w=channels[1].read();
+    REX::INFO("SO51 {} food={} limit={} receipt={} water={} limit={} receipt={} calls={}/{} player={}/{} events={}",
+        reason,f.remaining,f.threshold,f.receipt,w.remaining,w.threshold,w.receipt,
+        seenCan.load(),seenEquip.load(),playerCan.load(),playerEquip.load(),events.load());
+}
+void describe(const char* path,RE::TESForm* form,so::Kind kind){
+    if(!form){REX::INFO("SO51 {} no resolved form",path);return;}
+    const bool potion=form->Is(RE::AlchemyItem::FORM_ID);
+    const auto* item=potion ? form->As<RE::AlchemyItem>() : nullptr;
+    const auto id=form->GetFormID();
+    REX::INFO("SO51 {} form={:08X} ALCH={} cast={} kind={} medicine={}",path,id,potion,
+        item!=nullptr,int(kind),medicines->ContainsItem(form));
+    if(item && item->keywords && kind==so::Kind::other){
+        for(std::uint32_t i=0;i<item->numKeywords && i<24;++i)
+            if(item->keywords[i]) REX::INFO("SO51 {:08X} keyword {:08X}",id,item->keywords[i]->GetFormID());
+    }
+}
+struct Monitor final : RE::BSTEventSink<RE::TESEquipEvent>, RE::BSTEventSink<RE::MenuOpenCloseEvent>{
+    RE::BSEventNotifyControl ProcessEvent(const RE::TESEquipEvent& e,RE::BSTEventSource<RE::TESEquipEvent>*) override {
+        if(ready && e.actor && e.actor->IsPlayerRef() && e.equipped && ++events<=120){
+            REX::INFO("SO51 equipped {:08X}",e.baseObject);
+            snapshot("equipped");
+        }
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent& e,RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
+        const std::string_view menu=e.menuName;
+        if(menu=="PipboyMenu" || menu=="PipBoyMenu" || menu=="PauseMenu" || menu=="Console"){
+            REX::INFO("SO51 menu {} opening={}",menu,e.opening);
+            snapshot("menu");
+        }
+        return RE::BSEventNotifyControl::kContinue;
+    }
+};
+Monitor monitor;
+
 // A query may be speculative. Never reserve, modify inventory or report
 // success for an item the game rejected.
 Result canUse(Manager* mgr, RE::Actor* actor, Handle handle, Stack stack) {
     const auto result=originalCan(mgr,actor,handle,stack);
+    if(ready && traceUse) {
+        ++seenCan;
+        if(actor && actor->IsPlayerRef() && ++playerCan<=120)
+            REX::INFO("SO51 CanEquip handle={} result={}",handle,int(result));
+    }
     if (result!=Result::kSuccess || !ready || !actor || !actor->IsPlayerRef()) return result;
     auto* inventory=RE::BGSInventoryInterface::GetSingleton();
     auto* entry=inventory ? inventory->RequestInventoryItem(handle) : nullptr;
     const auto kind=identify(entry ? entry->object : nullptr);
+    if(traceUse && playerCan.load()<=120) describe("CanEquip",entry ? entry->object : nullptr,kind);
     if (kind==so::Kind::other) return result;
     if (kind==so::Kind::chem)
         return checkChem(actor,entry->object,true,[]{return true;}) ? result : Result::kNoEquipKeyword;
@@ -126,8 +174,10 @@ Result canUse(Manager* mgr, RE::Actor* actor, Handle handle, Stack stack) {
 bool equip(Manager* mgr, RE::Actor* actor, Object obj, Stack stack, std::uint32_t count,
            Slot slot, bool queue, bool force, bool sound, bool now, bool locked) {
     auto apply=[&]{return originalEquip(mgr,actor,obj,stack,count,slot,queue,force,sound,now,locked);};
+    if(ready && traceUse) ++seenEquip;
     if (!ready || !actor || !actor->IsPlayerRef()) return apply();
     const auto kind=identify(obj.object);
+    if(traceUse && ++playerEquip<=120) describe("EquipObject",obj.object,kind);
     if (kind==so::Kind::other) return apply();
     if (kind==so::Kind::chem) return checkChem(actor,obj.object,false,apply);
     const auto index=static_cast<unsigned>(kind);
@@ -192,7 +242,14 @@ void install() {
     std::error_code ec;
     traceUse=std::filesystem::is_regular_file("Data/F4SE/Plugins/SOConsumptionGate.trace",ec);
     ready=true;
-    if (traceUse) REX::INFO("SO gate decision tracing enabled");
+    if (traceUse) {
+        auto* eq=RE::TESEquipEvent::GetEventSource();
+        auto* ui=RE::UI::GetSingleton();
+        if(eq) eq->RegisterSink(&monitor);
+        if(ui) ui->RegisterSink<RE::MenuOpenCloseEvent>(&monitor);
+        REX::INFO("SO51 trace active equip source={} UI={}",eq!=nullptr,ui!=nullptr);
+        snapshot("startup");
+    }
     REX::INFO("Consumption gate active. CanEquip and EquipObject installed");
 }
 
@@ -200,6 +257,7 @@ void message(F4SE::MessagingInterface::Message* msg) {
     using M=F4SE::MessagingInterface;
     if (!msg) return;
     if (msg->type==M::kGameDataReady && msg->data && !ready) install();
+    if (msg->type==M::kPostLoadGame) snapshot("postload");
     if (msg->type==M::kPreLoadGame || msg->type==M::kNewGame) {gate.reset(); doses.reset();}
 }
 }
